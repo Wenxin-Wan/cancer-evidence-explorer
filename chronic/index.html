@@ -3310,17 +3310,97 @@ function itemHtml(kind, o, word, selected){
            ${gradeMix(isD ? linksByDis[o.id] : linksByRisk[o.id])}
            <span class="ct">${esc(isD ? countLab(nDis(o), relByDis[o.id]) : countLab(nRisk(o), relByRisk[o.id]))}</span></button>`;
 }
+/* A question or a mistyped word ("my father had a stroke", "asbestus") matches nothing as typed. Then the search is
+   tried once more on the name or search word that stands whole in the question, or on the nearest spelling, and a line
+   above the list says which words were used. The rules are those of the site's own search box (assets/search.js): a
+   cause goes before an outcome, then the longest phrase; words that name nothing are never searched alone; an organ
+   next to another word of its own is no cancer ("kidney stones"). */
+const LOOSE_MSG={en:'No exact match for “{q}”. Showing results for “{r}”.',zh:'没有找到“{q}”，下面是“{r}”的结果。',
+  fr:'Aucun résultat exact pour « {q} ». Résultats pour « {r} ».',es:'No hay coincidencia exacta para «{q}». Resultados para «{r}».',ru:'Точных совпадений с «{q}» нет. Показаны результаты для «{r}».',
+  pt:'Nenhuma correspondência exata para “{q}”. Resultados para “{r}”.',ar:'لا توجد نتيجة مطابقة تمامًا لـ«{q}». هذه نتائج «{r}».',
+  de:'Kein genauer Treffer für „{q}“. Ergebnisse für „{r}“.',ja:'「{q}」に完全に一致する項目はありません。「{r}」の結果を表示しています。',
+  it:'Nessuna corrispondenza esatta per «{q}». Risultati per «{r}».'};
+const looseFold=s=>String(s==null?'':s).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[\u2019\u2018]/g,"'")
+  .replace(/'s(?![\p{L}\p{N}])/gu,'').replace(/(^|[^\p{L}\p{N}])(?:qu|[cdjlmnst])'(?=\p{L})/gu,'$1').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const LOOSE_SMALL=new Set(looseFold('a an the and or for are is was it its be been being am can does do did what when where who how why which with from that this these those '+
+  'my me i you your we our he his she her they their could would should will if so as no not of to in on at by up than then there get gets getting got have has had having give gives '+
+  'cancer cancers cause causes causing caused risk risks factor factors raise raises increase increases lower prevent link links linked related bad safe danger dangerous harmful harm good carcinogen carcinogenic toxic '+
+  'about food eat eating eaten drink use using used much many too every day daily last year years old now mum mom mother father dad parents husband wife son daughter brother sister friend family history '+
+  'people person thing stuff chemical worker work working job factory disease diseases drug drugs vaccine vaccines vaccination treatment symptom symptoms pregnancy pregnant birth baby home after before men women man woman child children help '+
+  'le la les un une des du de et ou ce est il elle mon ma mes que qui en au aux dans avec sans sur pour par ne pas te va donne provoque causer danger dangereux risque vaccin travail pere mere mari femme fils fille frere soeur eu cancers '+
+  'el los las uno una unos unas del y o es mi mis con sin por para se si causa causan causar provoca produce riesgo peligroso cancerigeno vacuna trabajo padre madre marido esposa hijo hija hermano hermana tuvo tiene esta '+
+  'os as um uma do da dos das meu minha com sem risco vacina provocam il lo gli di che mio mia per rischio vaccino provoca tumore '+
+  'der die das ein eine und oder ist mein meine mit ohne von fur zu im verursacht krebs risiko impfung gefahrlich '+
+  'и в на не ли от о с у к по за из мой моя что как ли рак рака вызывает опасно вредно можно риск вакцина отца отец мать матери папы мамы мужа жены у меня был была').split(' '));
+const looseCJK=s=>/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(s);
+/* edit distance with swapped neighbours, given up past lim */
+function looseDist(a,b,lim){
+  if(Math.abs(a.length-b.length)>lim)return lim+1; let p2=null,p=Array.from({length:b.length+1},(_,j)=>j);
+  for(let i=1;i<=a.length;i++){const c=[i]; let low=i;
+    for(let j=1;j<=b.length;j++){let v=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));
+      if(i>1&&j>1&&a[i-1]===b[j-2]&&a[i-2]===b[j-1])v=Math.min(v,p2[j-2]+1); c[j]=v; if(v<low)low=v;}
+    if(low>lim)return lim+1; p2=p; p=c;}
+  return p[b.length];}
+/* rows: [names, search words, rank (0 a cause, 1 an outcome), true where a word of the name is a body part] */
+function looseIndex(rows){
+  const exact=new Map(), vocab=new Set(), noBr=n=>String(n).replace(/[(（][^)）]*[)）]/g,' ').replace(/\s+/g,' ');
+  const organs=rows.filter(r=>r[3]).flatMap(r=>r[0].map(n=>looseFold(noBr(n))));
+  rows.forEach(([names,words,rank,organ])=>{
+    const put=(t,own)=>{const f=looseFold(t); if(f.length<2)return;
+      f.split(' ').forEach(w=>{if(w.length>3)vocab.add(w);});
+      const part=!!organ&&!own&&!f.includes(' ')&&!organs.includes(f)&&organs.some(b=>looseCJK(f)?b.includes(f):(' '+b+' ').includes(' '+f+' '));
+      const e=exact.get(f); if(!e||rank<e.rank)exact.set(f,{t:String(t).trim(),rank,part});};
+    names.forEach(n=>{put(n,true); put(noBr(n),true);}); words.forEach(w=>put(w,false));});
+  return {exact,vocab};}
+function looseQuery(text,ix){
+  const shown=w=>text.split(/[^\p{L}\p{N}]+/u).concat(text.match(/[a-z0-9]+/gi)||[]).find(x=>looseFold(x)===w)||w;      /* the word as the reader typed it */
+  const q=looseFold(text.slice(0,120)); if(!q)return null;
+  const inside=q=>{const cjk=looseCJK(q), u=cjk?q.split(''):q.split(' '), got=[];
+    for(let n=Math.min(u.length,12);n>0;n--)for(let i=0;i+n<=u.length;i++){
+      const s=u.slice(i,i+n).join(cjk?'':' ');
+      if(s.length<2||s!==s.trim()||(!cjk&&s.split(' ').every(w=>LOOSE_SMALL.has(w)||/^\d+$/.test(w)||w.length<2)))continue;
+      if(cjk&&((i>0&&/[a-z0-9]/.test(u[i-1])&&/[a-z0-9]/.test(u[i]))||(i+n<u.length&&/[a-z0-9]/.test(u[i+n-1])&&/[a-z0-9]/.test(u[i+n]))))continue;
+      const e=ix.exact.get(s)||(!cjk&&s.length>4&&/[^s]s$/.test(s)?ix.exact.get(s.slice(0,-1)):null); if(!e)continue;
+      if(e.part&&(cjk||[u[i-1],u[i+n]].some(w=>w&&!LOOSE_SMALL.has(w))))continue;
+      if(got.some(g=>i<g.i+g.n&&g.i<i+n))continue;
+      got.push({i,n,t:e.t,rank:e.rank,len:s.length});}
+    got.sort((a,b)=>a.rank-b.rank||b.len-a.len||a.i-b.i); return got.length?got[0].t:null;};
+  const hit=inside(q); if(hit)return hit;
+  if(looseCJK(q)){const w=q.match(/[a-z0-9]{2,}/g); return w&&w.length===1&&w[0]!==q?shown(w[0]):null;}
+  /* one word is left that names something: "HPV vaccine", "le café est-il dangereux" (never "not sleeping") */
+  const left=q.split(' ').filter(w=>w.length>1&&!LOOSE_SMALL.has(w));
+  if(left.length===1&&left[0]!==q&&!/(^| )(not|no)( |$)/.test(q))return shown(left[0]);
+  const fixed=q.split(' ').slice(0,12).map(w=>{
+    if(w.length<6||ix.vocab.has(w)||LOOSE_SMALL.has(w))return w;
+    const lim=w.length>7?2:1; let best=w,bd=99;
+    ix.vocab.forEach(x=>{if(x[0]!==w[0])return; let k=looseDist(w,x,lim); if(k>lim)return; if(!ix.exact.has(x))k+=lim; if(k<bd){bd=k;best=x;}});
+    return best;}).join(' ');
+  return fixed===q?null:inside(fixed)||(fixed.includes(' ')?null:fixed);}
+let _looseIx = null, _looseLang = null;
+function looseWords(text){
+  if (_looseLang !== lang){
+    const row = (o, name, rank) => [[name, o.name], [].concat(o.aliases || [], o.aliases_zh || []), rank, false];
+    _looseIx = looseIndex(risks.map(r => row(r, riskName(r), 0)).concat(diseases.map(d => row(d, disName(d), 1))));
+    _looseLang = lang;
+  }
+  return looseQuery(text, _looseIx);
+}
 function renderPicker(){
   const x = t(), qq = query.trim();
   const host = $('picker');
   $('pickerHead').textContent = qq ? x.pickerResults : (tab === 'risk' ? x.pickerRisk : x.pickerDisease);
   $('explorer').classList.toggle('searching', !!qq);
   if (qq){
-    const hits = searchHits(norm(qq));
-    const total = hits.disease.length + hits.risk.length;
+    let hits = searchHits(norm(qq)), total = hits.disease.length + hits.risk.length, note = '';
+    /* nothing here and nothing in the cancer tool: the words inside the question, or the nearest spelling */
+    const used = total || cancerHits(norm(qq)).length ? null : looseWords(qq);
+    if (used){
+      hits = searchHits(norm(used)); total = hits.disease.length + hits.risk.length;
+      note = fillT(LOOSE_MSG[lang] || LOOSE_MSG.en, {q: qq, r: used});
+    }
     if (!total){ noMatchesHtml(host); return; }
-    setStatus(x.matchesN(total));
-    host.innerHTML = (tab === 'risk' ? ['risk', 'disease'] : ['disease', 'risk']).filter(k => hits[k].length).map(k =>
+    setStatus((note ? note + ' ' : '') + x.matchesN(total));
+    host.innerHTML = (note ? `<div class="note">${esc(note)}</div>` : '') + (tab === 'risk' ? ['risk', 'disease'] : ['disease', 'risk']).filter(k => hits[k].length).map(k =>
       `<div class="group-h">${esc(k === 'disease' ? x.pickerDisease : x.pickerRisk)} <span class="cnt">· ${hits[k].length}</span></div>` +
       hits[k].map(h => itemHtml(k, h.obj, h.word,
         k === 'disease' ? (tab === 'disease' && selDis === h.obj.id) : (tab === 'risk' && selRisk === h.obj.id))).join('')).join('');
